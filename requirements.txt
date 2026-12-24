@@ -1,0 +1,6 @@
+google-genai
+tavily-python
+gradio
+requests
+python-whois
+ddgs
