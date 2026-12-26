@@ -10,6 +10,16 @@ ACCOUNT_BALANCE = 10.0
 MAX_RISK_PERCENT = 0.015  # 1.5% = 0.15$
 LEVERAGE = 5
 
+def format_price(value, reference_price):
+    if reference_price < 0.001:
+        return round(value, 7)
+    elif reference_price < 0.1:
+        return round(value, 5)
+    elif reference_price < 10:
+        return round(value, 4)
+    else:
+        return round(value, 2)
+
 def calculate_ema(prices, period):
     if len(prices) < period:
         return sum(prices) / len(prices)
@@ -38,7 +48,6 @@ def calculate_macd(closes):
     ema12 = calculate_ema(closes, 12)
     ema26 = calculate_ema(closes, 26)
     macd_line = ema12 - ema26
-    # حساب خط الإشارة التقريبي من آخر 9 قيم
     macd_series = []
     for i in range(max(26, len(closes) - 15), len(closes) + 1):
         sub = closes[:i]
@@ -72,6 +81,19 @@ def get_candles(base_okx, inst_id, bar, limit):
     volumes = [float(c[5]) for c in candles]
     return highs, lows, closes, volumes
 
+def calculate_dynamic_margin(entry_price, sl_price):
+    max_loss_usd = ACCOUNT_BALANCE * MAX_RISK_PERCENT  # 0.15$
+    sl_distance_pct = abs(entry_price - sl_price) / entry_price
+    if sl_distance_pct <= 0:
+        return 2.0, 10.0
+    position_size = max_loss_usd / sl_distance_pct
+    margin_needed = position_size / LEVERAGE
+    # حماية المحفظة بحيث لا يتجاوز الهامش 80% من الرصيد
+    if margin_needed > (ACCOUNT_BALANCE * 0.8):
+        margin_needed = ACCOUNT_BALANCE * 0.8
+        position_size = margin_needed * LEVERAGE
+    return round(margin_needed, 2), round(position_size, 2)
+
 def analyze_market():
     base_okx = "https://www.okx." + "com/api/v5/market/"
     url = base_okx + "tickers?instType=SWAP"
@@ -79,27 +101,26 @@ def analyze_market():
     tickers = res.get("data", [])
     
     usdt_pairs = [t for t in tickers if t["instId"].endswith("-USDT-SWAP")]
-    top_pairs = sorted(usdt_pairs, key=lambda x: float(x.get("volCcy24h", 0)), reverse=True)[:20]
+    top_pairs = sorted(usdt_pairs, key=lambda x: float(x.get("volCcy24h", 0)), reverse=True)[:35]
     
     btc_price = next((float(t["last"]) for t in usdt_pairs if t["instId"] == "BTC-USDT-SWAP"), 0)
     btc_data = get_candles(base_okx, "BTC-USDT-SWAP", "4H", 210)
     btc_trend = "صاعد 🟢" if (btc_data and btc_data[2][-1] > calculate_ema(btc_data[2], 200)) else "هابط 🔴"
     
     opportunities = []
+    watchlist = []
     
     for pair in top_pairs:
         inst_id = pair["instId"]
         clean_symbol = inst_id.replace("-USDT-SWAP", "USDT")
         price = float(pair["last"])
         
-        # 1. فحص الاتجاه العام على فريم 4 ساعات (EMA 200)
         data_4h = get_candles(base_okx, inst_id, "4H", 210)
         if not data_4h or len(data_4h[2]) < 200:
             continue
         ema200_4h = calculate_ema(data_4h[2], 200)
         is_uptrend = price > ema200_4h
         
-        # 2. فحص نقطة الدخول الدقيقة على فريم الساعة (1H)
         data_1h = get_candles(base_okx, inst_id, "1H", 50)
         if not data_1h:
             continue
@@ -108,36 +129,50 @@ def analyze_market():
         rsi = calculate_rsi(closes)
         macd_line, signal_line = calculate_macd(closes)
         atr = calculate_atr(highs, lows, closes)
-        avg_vol = sum(volumes[-10:-1]) / 9
+        avg_vol = sum(volumes[-10:-1]) / 9 if len(volumes) >= 10 else volumes[-1]
         vol_spike = volumes[-1] > (avg_vol * 1.1)
         
-        # شروط الشراء المؤسسي (Long)
-        if is_uptrend and rsi <= 38 and macd_line > signal_line:
-            score = 85 + (7 if vol_spike else 0)
-            sl = round(price - (1.5 * atr), 4)
-            tp = round(price + (3.0 * atr), 4)
+        # 1. شروط الشراء المؤسسي (Long)
+        if is_uptrend and rsi <= 44 and macd_line > signal_line:
+            score = 85 + (7 if vol_spike else 0) + (5 if rsi <= 35 else 0)
+            sl = format_price(price - (1.5 * atr), price)
+            tp = format_price(price + (3.0 * atr), price)
+            entry_fmt = format_price(price, price)
+            margin, pos_size = calculate_dynamic_margin(price, sl)
+            
             opportunities.append((
                 score,
-                f"🟢 *شراء مؤسسي (Long):* `{clean_symbol}` | الثقة: `{score}%`\n"
-                f"   💵 الدخول: `{price}$` | RSI: `{rsi}` | الاتجاه 4H: صاعد\n"
-                f"   🎯 الهدف (2R): `{tp}$` | 🛑 الوقف (ATR): `{sl}$`"
+                f"🟢 *شراء (Long):* `{clean_symbol}` | الثقة: `{score}%`\n"
+                f"   💵 الدخول: `{entry_fmt}$` | RSI: `{rsi}`\n"
+                f"   🎯 الهدف: `{tp}$` | 🛑 الوقف: `{sl}$`\n"
+                f"   💰 الهامش المحسوب: `{margin}$` (حجم `{pos_size}$` برافعة `{LEVERAGE}x`)"
             ))
             
-        # شروط البيع المؤسسي (Short)
-        elif (not is_uptrend) and rsi >= 62 and macd_line < signal_line:
-            score = 85 + (7 if vol_spike else 0)
-            sl = round(price + (1.5 * atr), 4)
-            tp = round(price - (3.0 * atr), 4)
+        # 2. شروط البيع المؤسسي (Short)
+        elif (not is_uptrend) and rsi >= 56 and macd_line < signal_line:
+            score = 85 + (7 if vol_spike else 0) + (5 if rsi >= 65 else 0)
+            sl = format_price(price + (1.5 * atr), price)
+            tp = format_price(price - (3.0 * atr), price)
+            entry_fmt = format_price(price, price)
+            margin, pos_size = calculate_dynamic_margin(price, sl)
+            
             opportunities.append((
                 score,
-                f"🔴 *بيع مؤسسي (Short):* `{clean_symbol}` | الثقة: `{score}%`\n"
-                f"   💵 الدخول: `{price}$` | RSI: `{rsi}` | الاتجاه 4H: هابط\n"
-                f"   🎯 الهدف (2R): `{tp}$` | 🛑 الوقف (ATR): `{sl}$`"
+                f"🔴 *بيع (Short):* `{clean_symbol}` | الثقة: `{score}%`\n"
+                f"   💵 الدخول: `{entry_fmt}$` | RSI: `{rsi}`\n"
+                f"   🎯 الهدف: `{tp}$` | 🛑 الوقف: `{sl}$`\n"
+                f"   💰 الهامش المحسوب: `{margin}$` (حجم `{pos_size}$` برافعة `{LEVERAGE}x`)"
             ))
             
-    # ترتيب الفرص حسب أعلى درجة ثقة
+        # 3. قائمة المراقبة (عملات قريبة من تحقق الشروط)
+        elif is_uptrend and rsi <= 48:
+            watchlist.append((rsi, f"👀 `{clean_symbol}` (مراقبة Long) | السعر: `{format_price(price, price)}$` | RSI: `{rsi}`"))
+        elif (not is_uptrend) and rsi >= 52:
+            watchlist.append((100 - rsi, f"👀 `{clean_symbol}` (مراقبة Short) | السعر: `{format_price(price, price)}$` | RSI: `{rsi}`"))
+            
     opportunities.sort(key=lambda x: x[0], reverse=True)
-    return btc_price, btc_trend, [op[1] for op in opportunities]
+    watchlist.sort(key=lambda x: x[0])
+    return btc_price, btc_trend, [op[1] for op in opportunities], [w[1] for w in watchlist]
 
 def get_latest_news():
     rss_url = "https://cointelegraph." + "com/rss"
@@ -150,22 +185,27 @@ def get_latest_news():
 def send_telegram_report():
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     max_loss = round(ACCOUNT_BALANCE * MAX_RISK_PERCENT, 2)
-    margin = round(ACCOUNT_BALANCE * 0.30, 2)
     
     try:
-        btc_price, btc_trend, opps = analyze_market()
+        btc_price, btc_trend, opps, watchlist = analyze_market()
         news = get_latest_news()
         
-        opps_text = "\n\n".join(opps[:2]) if opps else "🛡️ *لا توجد فرصة تطابق شروط التأكيد الثلاثي هذه الساعة.* حماية رأس المال أولوية."
+        if opps:
+            opps_text = "\n\n".join(opps[:2])
+        else:
+            watch_text = "\n".join(watchlist[:2]) if watchlist else "لا توجد عملات قريبة حالياً."
+            opps_text = (
+                f"🛡️ *لا توجد صفقة مكتملة الشروط هذه الساعة.*\n\n"
+                f"🔎 *أقرب العملات تحت المراقبة:*\n{watch_text}"
+            )
         
         message = (
-            f"🏛️ *تقرير المحلل المؤسسي (Quantum V8.0)*\n"
+            f"🏛️ *تقرير المحلل المؤسسي (Quantum V9.0)*\n"
             f"🕒 التوقيت: `{now_str}`\n"
-            f"₿ البيتكوين: `{btc_price}$` (الاتجاه العام: {btc_trend})\n\n"
-            f"🎯 *أقوى الفرص المؤكدة (تنفيذ Bybit):*\n{opps_text}\n\n"
-            f"⚖️ *بروتوكول إدارة المخاطر الصارم:*\n"
-            f"• الهامش: `{margin}$` | الرافعة: `{LEVERAGE}x` | أقصى خسارة: `{max_loss}$` (1.5%)\n"
-            f"• الحد اليومي: صفقتان كحد أقصى في اليوم\n\n"
+            f"₿ البيتكوين: `{btc_price}$` (الاتجاه: {btc_trend})\n\n"
+            f"🎯 *تحليل الفرص (تنفيذ Bybit):*\n{opps_text}\n\n"
+            f"⚖️ *إدارة المخاطر الصارمة:*\n"
+            f"• أقصى خسارة للضربة: `{max_loss}$` (`1.5%`) | الحد: صفقتان يومياً\n\n"
             f"📰 *رادار الأخبار الساعية:*\n{news}"
         )
         
