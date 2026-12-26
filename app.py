@@ -88,7 +88,6 @@ def calculate_dynamic_margin(entry_price, sl_price):
         return 2.0, 10.0
     position_size = max_loss_usd / sl_distance_pct
     margin_needed = position_size / LEVERAGE
-    # حماية المحفظة بحيث لا يتجاوز الهامش 80% من الرصيد
     if margin_needed > (ACCOUNT_BALANCE * 0.8):
         margin_needed = ACCOUNT_BALANCE * 0.8
         position_size = margin_needed * LEVERAGE
@@ -101,14 +100,17 @@ def analyze_market():
     tickers = res.get("data", [])
     
     usdt_pairs = [t for t in tickers if t["instId"].endswith("-USDT-SWAP")]
-    top_pairs = sorted(usdt_pairs, key=lambda x: float(x.get("volCcy24h", 0)), reverse=True)[:35]
+    top_pairs = sorted(usdt_pairs, key=lambda x: float(x.get("volCcy24h", 0)), reverse=True)[:40]
     
     btc_price = next((float(t["last"]) for t in usdt_pairs if t["instId"] == "BTC-USDT-SWAP"), 0)
     btc_data = get_candles(base_okx, "BTC-USDT-SWAP", "4H", 210)
-    btc_trend = "صاعد 🟢" if (btc_data and btc_data[2][-1] > calculate_ema(btc_data[2], 200)) else "هابط 🔴"
+    btc_is_bullish = bool(btc_data and btc_data[2][-1] > calculate_ema(btc_data[2], 200))
+    btc_trend = "صاعد 🟢" if btc_is_bullish else "هابط 🔴 (وضع صيد الشورت)"
     
-    opportunities = []
-    watchlist = []
+    short_opps = []
+    long_opps = []
+    short_watch = []
+    long_watch = []
     
     for pair in top_pairs:
         inst_id = pair["instId"]
@@ -132,47 +134,55 @@ def analyze_market():
         avg_vol = sum(volumes[-10:-1]) / 9 if len(volumes) >= 10 else volumes[-1]
         vol_spike = volumes[-1] > (avg_vol * 1.1)
         
-        # 1. شروط الشراء المؤسسي (Long)
-        if is_uptrend and rsi <= 44 and macd_line > signal_line:
-            score = 85 + (7 if vol_spike else 0) + (5 if rsi <= 35 else 0)
-            sl = format_price(price - (1.5 * atr), price)
-            tp = format_price(price + (3.0 * atr), price)
-            entry_fmt = format_price(price, price)
-            margin, pos_size = calculate_dynamic_margin(price, sl)
-            
-            opportunities.append((
-                score,
-                f"🟢 *شراء (Long):* `{clean_symbol}` | الثقة: `{score}%`\n"
-                f"   💵 الدخول: `{entry_fmt}$` | RSI: `{rsi}`\n"
-                f"   🎯 الهدف: `{tp}$` | 🛑 الوقف: `{sl}$`\n"
-                f"   💰 الهامش المحسوب: `{margin}$` (حجم `{pos_size}$` برافعة `{LEVERAGE}x`)"
-            ))
-            
-        # 2. شروط البيع المؤسسي (Short)
-        elif (not is_uptrend) and rsi >= 56 and macd_line < signal_line:
-            score = 85 + (7 if vol_spike else 0) + (5 if rsi >= 65 else 0)
+        # 1. استخراج صفقات الشورت (Short) - الأولوية القصوى
+        if (not is_uptrend) and rsi >= 54 and macd_line < signal_line:
+            score = 86 + (6 if vol_spike else 0) + (5 if rsi >= 62 else 0)
             sl = format_price(price + (1.5 * atr), price)
             tp = format_price(price - (3.0 * atr), price)
             entry_fmt = format_price(price, price)
             margin, pos_size = calculate_dynamic_margin(price, sl)
             
-            opportunities.append((
+            short_opps.append((
                 score,
-                f"🔴 *بيع (Short):* `{clean_symbol}` | الثقة: `{score}%`\n"
+                f"🔴 *بيع مؤكد (Short):* `{clean_symbol}` | الثقة: `{score}%`\n"
                 f"   💵 الدخول: `{entry_fmt}$` | RSI: `{rsi}`\n"
                 f"   🎯 الهدف: `{tp}$` | 🛑 الوقف: `{sl}$`\n"
                 f"   💰 الهامش المحسوب: `{margin}$` (حجم `{pos_size}$` برافعة `{LEVERAGE}x`)"
             ))
+        elif (not is_uptrend) and rsi >= 48:
+            # ترتيب حسب أعلى RSI (الأقرب لنقطة البيع)
+            short_watch.append((rsi, f"🔻 `{clean_symbol}` (مراقبة Short) | السعر: `{format_price(price, price)}$` | RSI: `{rsi}`"))
+
+        # 2. استخراج صفقات اللونغ (Long) - تعمل فقط إذا لم يكن البيتكوين هابطاً
+        if btc_is_bullish:
+            if is_uptrend and rsi <= 44 and macd_line > signal_line:
+                score = 85 + (7 if vol_spike else 0)
+                sl = format_price(price - (1.5 * atr), price)
+                tp = format_price(price + (3.0 * atr), price)
+                entry_fmt = format_price(price, price)
+                margin, pos_size = calculate_dynamic_margin(price, sl)
+                
+                long_opps.append((
+                    score,
+                    f"🟢 *شراء مؤكد (Long):* `{clean_symbol}` | الثقة: `{score}%`\n"
+                    f"   💵 الدخول: `{entry_fmt}$` | RSI: `{rsi}`\n"
+                    f"   🎯 الهدف: `{tp}$` | 🛑 الوقف: `{sl}$`\n"
+                    f"   💰 الهامش المحسوب: `{margin}$` (حجم `{pos_size}$` برافعة `{LEVERAGE}x`)"
+                ))
+            elif is_uptrend and rsi <= 48:
+                long_watch.append((rsi, f"👀 `{clean_symbol}` (مراقبة Long) | السعر: `{format_price(price, price)}$` | RSI: `{rsi}`"))
             
-        # 3. قائمة المراقبة (عملات قريبة من تحقق الشروط)
-        elif is_uptrend and rsi <= 48:
-            watchlist.append((rsi, f"👀 `{clean_symbol}` (مراقبة Long) | السعر: `{format_price(price, price)}$` | RSI: `{rsi}`"))
-        elif (not is_uptrend) and rsi >= 52:
-            watchlist.append((100 - rsi, f"👀 `{clean_symbol}` (مراقبة Short) | السعر: `{format_price(price, price)}$` | RSI: `{rsi}`"))
-            
-    opportunities.sort(key=lambda x: x[0], reverse=True)
-    watchlist.sort(key=lambda x: x[0])
-    return btc_price, btc_trend, [op[1] for op in opportunities], [w[1] for w in watchlist]
+    short_opps.sort(key=lambda x: x[0], reverse=True)
+    long_opps.sort(key=lambda x: x[0], reverse=True)
+    short_watch.sort(key=lambda x: x[0], reverse=True)
+    long_watch.sort(key=lambda x: x[0])
+    
+    all_opps = [op[1] for op in short_opps] + [op[1] for op in long_opps]
+    all_watch = [w[1] for w in short_watch[:2]]
+    if btc_is_bullish and long_watch:
+        all_watch.append(long_watch[0][1])
+        
+    return btc_price, btc_trend, all_opps, all_watch
 
 def get_latest_news():
     rss_url = "https://cointelegraph." + "com/rss"
@@ -193,16 +203,16 @@ def send_telegram_report():
         if opps:
             opps_text = "\n\n".join(opps[:2])
         else:
-            watch_text = "\n".join(watchlist[:2]) if watchlist else "لا توجد عملات قريبة حالياً."
+            watch_text = "\n".join(watchlist[:2]) if watchlist else "السوق هادئ حالياً، لا توجد عملات قريبة من المقاومة."
             opps_text = (
-                f"🛡️ *لا توجد صفقة مكتملة الشروط هذه الساعة.*\n\n"
-                f"🔎 *أقرب العملات تحت المراقبة:*\n{watch_text}"
+                f"🛡️ *لا توجد صفقة شورت مكتملة الشروط هذه الساعة.*\n\n"
+                f"🔎 *أقرب العملات للهبوط (مراقبة Short):*\n{watch_text}"
             )
         
         message = (
-            f"🏛️ *تقرير المحلل المؤسسي (Quantum V9.0)*\n"
+            f"🏛️ *تقرير المحلل المؤسسي (Quantum V9.5)*\n"
             f"🕒 التوقيت: `{now_str}`\n"
-            f"₿ البيتكوين: `{btc_price}$` (الاتجاه: {btc_trend})\n\n"
+            f"₿ البيتكوين: `{btc_price}$` ({btc_trend})\n\n"
             f"🎯 *تحليل الفرص (تنفيذ Bybit):*\n{opps_text}\n\n"
             f"⚖️ *إدارة المخاطر الصارمة:*\n"
             f"• أقصى خسارة للضربة: `{max_loss}$` (`1.5%`) | الحد: صفقتان يومياً\n\n"
